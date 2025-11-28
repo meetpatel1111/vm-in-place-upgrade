@@ -1,0 +1,473 @@
+name: Azure VM OS In-Place Upgrade
+
+on:
+  workflow_dispatch:
+    inputs:
+      resource_group:
+        description: 'Azure Resource Group name'
+        required: true
+        type: string
+      vm_name:
+        description: 'VM name to upgrade'
+        required: true
+        type: string
+      target_os_version:
+        description: 'Target OS version (e.g., 22.04 for Ubuntu, 8 or 9 for RHEL)'
+        required: true
+        type: string
+      os_type:
+        description: 'OS Type'
+        required: true
+        type: choice
+        options:
+          - ubuntu
+          - rhel
+          - centos
+          - almalinux
+          - rocky
+          - windows
+      create_backup:
+        description: 'Create backup disk before upgrade'
+        required: true
+        type: boolean
+        default: true
+      auto_reboot:
+        description: 'Automatically reboot VM after upgrade (Linux only)'
+        required: true
+        type: boolean
+        default: false
+      iso_url:
+        description: 'Windows Server ISO URL (required for Windows)'
+        required: false
+        type: string
+      windows_product_key:
+        description: 'Windows Server product key (optional)'
+        required: false
+        type: string
+      run_pre_check:
+        description: 'Run pre-upgrade checks'
+        required: true
+        type: boolean
+        default: true
+      azure_subscription_id:
+        description: 'Azure Subscription ID (optional if set in secrets)'
+        required: false
+        type: string
+
+env:
+  BACKUP_DISK_NAME: "${{ inputs.vm_name }}-backup-${{ github.run_number }}"
+  AZURE_SUBSCRIPTION_ID: ${{ inputs.azure_subscription_id || secrets.AZURE_SUBSCRIPTION_ID }}
+
+jobs:
+  validate:
+    name: Validate Inputs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate inputs
+        run: |
+          echo "Resource Group: ${{ inputs.resource_group }}"
+          echo "VM Name: ${{ inputs.vm_name }}"
+          echo "Target OS Version: ${{ inputs.target_os_version }}"
+          echo "OS Type: ${{ inputs.os_type }}"
+          echo "Create Backup: ${{ inputs.create_backup }}"
+          echo "Auto Reboot: ${{ inputs.auto_reboot }}"
+          
+          if [ -z "${{ env.AZURE_SUBSCRIPTION_ID }}" ]; then
+            echo "ERROR: Azure Subscription ID not provided"
+            exit 1
+          fi
+
+  snapshot:
+    name: Create VM Snapshots
+    runs-on: ubuntu-latest
+    needs: validate
+    if: inputs.create_backup == true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Azure Login
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Set Azure Subscription
+        run: |
+          az account set --subscription "${{ env.AZURE_SUBSCRIPTION_ID }}"
+
+      - name: Create VM snapshots (PowerShell)
+        if: inputs.os_type == 'windows'
+        uses: azure/powershell@v1
+        with:
+          inlineScript: |
+            ./scripts/Create-VMSnapshot.ps1 `
+              -ResourceGroupName "${{ inputs.resource_group }}" `
+              -VMName "${{ inputs.vm_name }}"
+          azPSVersion: 'latest'
+
+      - name: Create backup disk (Bash)
+        if: inputs.os_type != 'windows'
+        run: |
+          chmod +x ./scripts/create-backup-disk.sh
+          ./scripts/create-backup-disk.sh \
+            "${{ inputs.resource_group }}" \
+            "${{ inputs.vm_name }}" \
+            "${{ env.BACKUP_DISK_NAME }}"
+
+      - name: Upload snapshot info
+        uses: actions/upload-artifact@v4
+        with:
+          name: snapshot-info
+          path: |
+            vm-snapshots-info.json
+            backup_disk_id.txt
+            snapshot_name.txt
+          retention-days: 30
+
+      - name: Output snapshot details
+        run: |
+          echo "### Snapshots Created ✅" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **VM**: ${{ inputs.vm_name }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Resource Group**: ${{ inputs.resource_group }}" >> $GITHUB_STEP_SUMMARY
+
+  create-upgrade-disk:
+    name: Create Upgrade Disk (Windows)
+    runs-on: ubuntu-latest
+    needs: [validate, snapshot]
+    if: inputs.os_type == 'windows'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Azure Login
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Set Azure Subscription
+        run: |
+          az account set --subscription "${{ env.AZURE_SUBSCRIPTION_ID }}"
+
+      - name: Create and attach upgrade disk
+        uses: azure/powershell@v1
+        with:
+          inlineScript: |
+            ./scripts/Create-UpgradeDisk.ps1 `
+              -ResourceGroupName "${{ inputs.resource_group }}" `
+              -VMName "${{ inputs.vm_name }}" `
+              -DiskSizeGB 127
+          azPSVersion: 'latest'
+
+      - name: Upload disk info
+        uses: actions/upload-artifact@v4
+        with:
+          name: upgrade-disk-info
+          path: upgrade-disk-info.json
+          retention-days: 30
+
+      - name: Output disk details
+        run: |
+          echo "### Upgrade Disk Created ✅" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Disk Size**: 127GB" >> $GITHUB_STEP_SUMMARY
+          echo "- **Purpose**: Windows Server upgrade files" >> $GITHUB_STEP_SUMMARY
+
+  pre-check:
+    name: Pre-Upgrade Checks
+    runs-on: ubuntu-latest
+    needs: [validate, snapshot, create-upgrade-disk]
+    if: |
+      always() && 
+      needs.validate.result == 'success' &&
+      (needs.snapshot.result == 'success' || needs.snapshot.result == 'skipped') &&
+      (needs.create-upgrade-disk.result == 'success' || needs.create-upgrade-disk.result == 'skipped') &&
+      inputs.run_pre_check == true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Azure Login
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Set Azure Subscription
+        run: |
+          az account set --subscription "${{ env.AZURE_SUBSCRIPTION_ID }}"
+
+      - name: Run pre-upgrade checks (Linux)
+        if: inputs.os_type != 'windows'
+        run: |
+          chmod +x ./scripts/pre-upgrade-check.sh
+          
+          az vm run-command invoke \
+            --resource-group "${{ inputs.resource_group }}" \
+            --name "${{ inputs.vm_name }}" \
+            --command-id RunShellScript \
+            --scripts @./scripts/pre-upgrade-check.sh \
+            --output table
+
+      - name: Run pre-upgrade checks (Windows)
+        if: inputs.os_type == 'windows'
+        run: |
+          az vm run-command invoke \
+            --resource-group "${{ inputs.resource_group }}" \
+            --name "${{ inputs.vm_name }}" \
+            --command-id RunPowerShellScript \
+            --scripts @./scripts/Pre-UpgradeCheck.ps1 \
+            --output table
+
+      - name: Output pre-check results
+        run: |
+          echo "### Pre-Upgrade Checks Completed ✅" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Review the output above for any warnings or errors" >> $GITHUB_STEP_SUMMARY
+
+  upgrade:
+    name: Perform OS Upgrade
+    runs-on: ubuntu-latest
+    needs: [validate, snapshot, create-upgrade-disk, pre-check]
+    if: |
+      always() && 
+      needs.validate.result == 'success' &&
+      (needs.snapshot.result == 'success' || needs.snapshot.result == 'skipped') &&
+      (needs.create-upgrade-disk.result == 'success' || needs.create-upgrade-disk.result == 'skipped') &&
+      (needs.pre-check.result == 'success' || needs.pre-check.result == 'skipped')
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Azure Login
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Set Azure Subscription
+        run: |
+          az account set --subscription "${{ env.AZURE_SUBSCRIPTION_ID }}"
+
+      - name: Perform upgrade for Ubuntu
+        if: inputs.os_type == 'ubuntu'
+        run: |
+          chmod +x ./scripts/ubuntu-upgrade.sh
+          
+          echo "Starting Ubuntu upgrade to version ${{ inputs.target_os_version }}"
+          
+          az vm run-command invoke \
+            --resource-group "${{ inputs.resource_group }}" \
+            --name "${{ inputs.vm_name }}" \
+            --command-id RunShellScript \
+            --scripts @./scripts/ubuntu-upgrade.sh \
+            --parameters "${{ inputs.target_os_version }}" \
+            --output table
+        timeout-minutes: 90
+
+      - name: Perform upgrade for RHEL/CentOS/AlmaLinux/Rocky
+        if: inputs.os_type != 'ubuntu' && inputs.os_type != 'windows'
+        run: |
+          chmod +x ./scripts/rhel-centos-upgrade.sh
+          
+          echo "Starting RHEL-based upgrade to version ${{ inputs.target_os_version }}"
+          
+          az vm run-command invoke \
+            --resource-group "${{ inputs.resource_group }}" \
+            --name "${{ inputs.vm_name }}" \
+            --command-id RunShellScript \
+            --scripts @./scripts/rhel-centos-upgrade.sh \
+            --parameters "${{ inputs.target_os_version }}" \
+            --output table
+        timeout-minutes: 90
+
+      - name: Perform upgrade for Windows Server
+        if: inputs.os_type == 'windows'
+        run: |
+          if [ -z "${{ inputs.iso_url }}" ]; then
+            echo "ERROR: ISO URL is required for Windows upgrades"
+            exit 1
+          fi
+          
+          echo "Starting Windows Server upgrade to version ${{ inputs.target_os_version }}"
+          
+          # Create upgrade script with parameters
+          cat > upgrade-script.ps1 << 'EOF'
+          # Download ISO if URL provided
+          $isoUrl = "${{ inputs.iso_url }}"
+          $isoPath = "D:\WindowsServer.iso"
+          
+          Write-Host "Downloading Windows Server ISO..."
+          Invoke-WebRequest -Uri $isoUrl -OutFile $isoPath -UseBasicParsing
+          
+          Write-Host "Starting upgrade process..."
+          D:\Start-WindowsServerUpgrade.ps1 `
+            -TargetVersion "${{ inputs.target_os_version }}" `
+            -ISOPath $isoPath `
+            -UpgradeDrive "D:" `
+            ${{ inputs.windows_product_key && format('-ProductKey "{0}"', inputs.windows_product_key) || '' }} `
+            -AutoUpgrade
+          EOF
+          
+          # Copy upgrade script to VM
+          az vm run-command invoke \
+            --resource-group "${{ inputs.resource_group }}" \
+            --name "${{ inputs.vm_name }}" \
+            --command-id RunPowerShellScript \
+            --scripts @./scripts/Start-WindowsServerUpgrade.ps1 @upgrade-script.ps1 \
+            --output table
+        timeout-minutes: 120
+
+      - name: Output upgrade status
+        run: |
+          echo "### OS Upgrade Completed ✅" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **VM**: ${{ inputs.vm_name }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Target OS**: ${{ inputs.os_type }} ${{ inputs.target_os_version }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "⚠️ **VM requires reboot to complete upgrade**" >> $GITHUB_STEP_SUMMARY
+
+  reboot:
+    name: Reboot VM
+    runs-on: ubuntu-latest
+    needs: upgrade
+    if: inputs.auto_reboot == true && inputs.os_type != 'windows'
+    steps:
+      - name: Azure Login
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Set Azure Subscription
+        run: |
+          az account set --subscription "${{ env.AZURE_SUBSCRIPTION_ID }}"
+
+      - name: Restart VM
+        run: |
+          echo "Restarting VM: ${{ inputs.vm_name }}"
+          az vm restart \
+            --resource-group "${{ inputs.resource_group }}" \
+            --name "${{ inputs.vm_name }}"
+          
+          echo "Waiting for VM to be running..."
+          sleep 60
+          
+          # Wait for VM to be fully running
+          for i in {1..30}; do
+            STATUS=$(az vm get-instance-view \
+              --resource-group "${{ inputs.resource_group }}" \
+              --name "${{ inputs.vm_name }}" \
+              --query "instanceView.statuses[?starts_with(code, 'PowerState/')].displayStatus" \
+              -o tsv)
+            
+            if [ "$STATUS" == "VM running" ]; then
+              echo "VM is running"
+              break
+            fi
+            
+            echo "Waiting for VM... (attempt $i/30)"
+            sleep 10
+          done
+
+      - name: Output reboot status
+        run: |
+          echo "### VM Rebooted ✅" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "VM ${{ inputs.vm_name }} has been restarted" >> $GITHUB_STEP_SUMMARY
+
+  verify:
+    name: Post-Upgrade Verification
+    runs-on: ubuntu-latest
+    needs: [upgrade, reboot]
+    if: always() && needs.upgrade.result == 'success'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Azure Login
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Set Azure Subscription
+        run: |
+          az account set --subscription "${{ env.AZURE_SUBSCRIPTION_ID }}"
+
+      - name: Run post-upgrade verification
+        run: |
+          # Wait a bit if just rebooted
+          if [ "${{ needs.reboot.result }}" == "success" ]; then
+            echo "Waiting 30 seconds for VM to stabilize..."
+            sleep 30
+          fi
+          
+          if [ "${{ inputs.os_type }}" == "windows" ]; then
+            # Windows verification
+            az vm run-command invoke \
+              --resource-group "${{ inputs.resource_group }}" \
+              --name "${{ inputs.vm_name }}" \
+              --command-id RunPowerShellScript \
+              --scripts @./scripts/Post-UpgradeVerify.ps1 \
+              --output table
+          else
+            # Linux verification
+            chmod +x ./scripts/post-upgrade-verify.sh
+            az vm run-command invoke \
+              --resource-group "${{ inputs.resource_group }}" \
+              --name "${{ inputs.vm_name }}" \
+              --command-id RunShellScript \
+              --scripts @./scripts/post-upgrade-verify.sh \
+              --output table
+          fi
+
+      - name: Output verification results
+        run: |
+          echo "### Post-Upgrade Verification Completed ✅" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Review the verification output above" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          if [ "${{ inputs.create_backup }}" == "true" ]; then
+            echo "### Rollback Information" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "If you need to rollback, use the backup disk:" >> $GITHUB_STEP_SUMMARY
+            echo "- **Backup Disk**: ${{ env.BACKUP_DISK_NAME }}" >> $GITHUB_STEP_SUMMARY
+            echo "- **Script**: \`./scripts/rollback-from-backup.sh\`" >> $GITHUB_STEP_SUMMARY
+          fi
+
+  summary:
+    name: Workflow Summary
+    runs-on: ubuntu-latest
+    needs: [validate, snapshot, create-upgrade-disk, pre-check, upgrade, reboot, verify]
+    if: always()
+    steps:
+      - name: Generate summary
+        run: |
+          echo "# Azure VM OS Upgrade Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "## Configuration" >> $GITHUB_STEP_SUMMARY
+          echo "- **VM Name**: ${{ inputs.vm_name }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Resource Group**: ${{ inputs.resource_group }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **OS Type**: ${{ inputs.os_type }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Target Version**: ${{ inputs.target_os_version }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "## Job Results" >> $GITHUB_STEP_SUMMARY
+          echo "- Validation: ${{ needs.validate.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Snapshot: ${{ needs.snapshot.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Create Upgrade Disk: ${{ needs.create-upgrade-disk.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Pre-Check: ${{ needs.pre-check.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Upgrade: ${{ needs.upgrade.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Reboot: ${{ needs.reboot.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Verification: ${{ needs.verify.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          
+          if [ "${{ needs.upgrade.result }}" == "success" ]; then
+            echo "✅ **Upgrade completed successfully**" >> $GITHUB_STEP_SUMMARY
+            
+            if [ "${{ inputs.os_type }}" == "windows" ]; then
+              echo "" >> $GITHUB_STEP_SUMMARY
+              echo "### Windows Server Notes" >> $GITHUB_STEP_SUMMARY
+              echo "- The server will reboot multiple times automatically" >> $GITHUB_STEP_SUMMARY
+              echo "- Monitor progress via Azure Serial Console" >> $GITHUB_STEP_SUMMARY
+              echo "- Upgrade typically takes 30-90 minutes" >> $GITHUB_STEP_SUMMARY
+            fi
+          else
+            echo "❌ **Upgrade failed - check logs above**" >> $GITHUB_STEP_SUMMARY
+          fi
